@@ -3,7 +3,15 @@
  * Chromeはイベントで起こしたService Workerに対し、スクリプトの評価中に同期的に登録されたリスナーにだけイベントを届ける。
  * そのため、リスナーはすべてトップレベルで登録し、状態の読み込みは非同期の初期化処理で行う
  */
-import { snapshotManager, storageService, titlePersistence, treeStateManager, unreadTracker } from './background-services';
+import {
+  faviconPersistence,
+  snapshotManager,
+  storageService,
+  tabUrlPersistence,
+  titlePersistence,
+  treeStateManager,
+  unreadTracker,
+} from './background-services';
 import { exposeE2ETestHooks } from './e2e-test-hooks';
 import { runEventHandler } from './handler-tracking';
 import { registerRequestListener } from './requests/request-router';
@@ -48,8 +56,29 @@ async function restoreTreeState(): Promise<void> {
 }
 
 async function initialize(): Promise<void> {
-  await titlePersistence.loadFromStorage();
+  await Promise.all([
+    titlePersistence.loadFromStorage(),
+    faviconPersistence.loadFromStorage(),
+    tabUrlPersistence.loadFromStorage(),
+  ]);
   await restoreTreeState();
+
+  const allTabs = await chrome.tabs.query({});
+  const activeTabIds: number[] = [];
+  const activeUrls: string[] = [];
+  for (const tab of allTabs) {
+    if (tab.id !== undefined) {
+      activeTabIds.push(tab.id);
+    }
+    const url = tab.url || tab.pendingUrl;
+    if (url) {
+      activeUrls.push(url);
+    }
+  }
+  titlePersistence.cleanup(activeTabIds);
+  await faviconPersistence.cleanup(activeUrls);
+  await tabUrlPersistence.syncFromChromeTabs(allTabs);
+
   unreadTracker.setInitialLoadComplete();
   treeStateManager.notifyStateChanged();
 

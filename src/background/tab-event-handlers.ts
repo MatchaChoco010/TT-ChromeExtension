@@ -1,7 +1,14 @@
 /**
  * Chromeのタブ・webNavigationイベントの処理
  */
-import { storageService, treeStateManager, unreadTracker, titlePersistence } from './background-services';
+import {
+  faviconPersistence,
+  storageService,
+  tabUrlPersistence,
+  titlePersistence,
+  treeStateManager,
+  unreadTracker,
+} from './background-services';
 import { pendingTabParents, pendingDuplicateSources, pendingLinkClicks, restoringTabIds, lastActiveTabByWindow, detachedPinnedTabsByWindow, snapshotRestoreState } from './pending-state';
 import { trackHandler, waitForTreeStateInitialization, runEventHandler } from './handler-tracking';
 import { isGroupTabUrl, isSidePanelUrl } from '@/utils/extension-urls';
@@ -105,6 +112,10 @@ export async function handleTabCreated(tab: chrome.tabs.Tab): Promise<void> {
     return;
   }
   if (currentTab.pinned) {
+    const pinnedUrl = currentTab.url || currentTab.pendingUrl;
+    if (pinnedUrl) {
+      tabUrlPersistence.saveUrl(tab.id, pinnedUrl);
+    }
     if (!treeStateManager.isPinnedTabInAnyView(tab.id, currentTab.windowId)) {
       treeStateManager.updatePinnedStateFromChromeEvent(tab.id, currentTab.windowId, true);
     }
@@ -240,6 +251,10 @@ export async function handleTabCreated(tab: chrome.tabs.Tab): Promise<void> {
 
     const isNormalDuplicate = isDuplicatedTab && !isSubtreeDuplicate;
 
+    if (tabUrl) {
+      tabUrlPersistence.saveUrl(tab.id, tabUrl);
+    }
+
     await treeStateManager.addTab(tab, parentTabId, tab.windowId!, undefined, insertAfterTabId);
 
     // 複製タブは元のタブが見えている=親は既に展開済みなのでスキップ
@@ -272,6 +287,7 @@ export async function handleTabRemoved(
       await unreadTracker.markAsRead(tabId);
     }
     titlePersistence.removeTitle(tabId);
+    tabUrlPersistence.removeUrl(tabId);
     treeStateManager.notifyStateChanged();
     return;
   }
@@ -286,6 +302,7 @@ export async function handleTabRemoved(
   }
 
   titlePersistence.removeTitle(tabId);
+  tabUrlPersistence.removeUrl(tabId);
 
   await treeStateManager.syncTreeStateToChromeTabs();
 
@@ -331,12 +348,13 @@ export async function handleTabUpdated(
     titlePersistence.saveTitle(tabId, tab.title);
   }
 
+  const updatedUrl = changeInfo.url || tab.url;
+  if (updatedUrl) {
+    tabUrlPersistence.saveUrl(tabId, updatedUrl);
+  }
+
   if (changeInfo.favIconUrl && tab.url) {
-    const storedFavicons = await storageService.get(STORAGE_KEYS.TAB_FAVICONS);
-    await storageService.set(STORAGE_KEYS.TAB_FAVICONS, {
-      ...storedFavicons,
-      [tab.url]: changeInfo.favIconUrl,
-    });
+    faviconPersistence.saveFavicon(tab.url, changeInfo.favIconUrl);
   }
 
   if (changeInfo.pinned !== undefined) {
@@ -427,5 +445,6 @@ export async function handleTabReplaced(
   removedTabId: number,
 ): Promise<void> {
   await treeStateManager.replaceTabId(removedTabId, addedTabId);
+  tabUrlPersistence.replaceTabId(removedTabId, addedTabId);
   treeStateManager.notifyStateChanged();
 }

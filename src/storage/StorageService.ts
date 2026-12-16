@@ -12,6 +12,7 @@ export const STORAGE_KEYS = {
   GROUPS: 'groups' as const,
   TAB_TITLES: 'tab_titles' as const,
   TAB_FAVICONS: 'tab_favicons' as const,
+  TAB_URLS: 'tab_urls' as const,
 } satisfies Record<string, StorageKey>;
 
 /**

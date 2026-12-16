@@ -7,12 +7,18 @@ import type {
   GroupInfo,
   GroupDetails,
   StateUpdatedNotification,
+  TabUrlsMap,
 } from '@/types';
 import { STORAGE_KEYS } from '@/storage/StorageService';
 import { ignoreMissingTabOrWindow, sendMessageToExtensionPages } from '@/utils/chrome-errors';
 import { isSidePanelUrl } from '@/utils/extension-urls';
 import { collectTabIds, flattenTabNodes } from '@/utils/tab-tree';
 import { ChromeTabSynchronizer } from './ChromeTabSynchronizer';
+import {
+  buildViewsFromSnapshotInPlace,
+  type SnapshotTabInput,
+  type SnapshotViewInput,
+} from './snapshot-inplace-matcher';
 
 /**
  * ノード検索結果
@@ -1752,9 +1758,17 @@ export class TreeStateManager {
         chromeWindowIds.includes(w.windowId)
       );
 
-      await this.restoreGroupTabs();
+      const rawTabUrls = await this.storageService.get(STORAGE_KEYS.TAB_URLS);
+      const tabUrlsMap = this.extractValidTabUrlsMap(rawTabUrls);
 
-      await this.rebuildTabIds();
+      for (const windowState of this.windows) {
+        if (this.hasAnySavedUrlForWindow(windowState, tabUrlsMap)) {
+          await this.restoreWindowByUrlMatching(windowState, tabUrlsMap);
+        } else {
+          await this.restoreGroupTabsForWindow(windowState);
+          await this.rebuildTabIdsForWindow(windowState);
+        }
+      }
 
       await this.persistState();
       await this.syncTreeStateToChromeTabs();
@@ -1770,116 +1784,238 @@ export class TreeStateManager {
     }
   }
 
+  private extractValidTabUrlsMap(raw: unknown): TabUrlsMap {
+    if (!raw || typeof raw !== 'object' || 'windows' in raw) {
+      return {};
+    }
+    const result: TabUrlsMap = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      const numericId = Number(key);
+      if (!Number.isNaN(numericId) && typeof value === 'string' && value.length > 0) {
+        result[numericId] = value;
+      }
+    }
+    return result;
+  }
+
+  private hasAnySavedUrlForWindow(windowState: WindowState, tabUrlsMap: TabUrlsMap): boolean {
+    for (const viewState of windowState.views) {
+      for (const tabId of viewState.pinnedTabIds) {
+        if (tabUrlsMap[tabId]) return true;
+      }
+      for (const node of flattenTabNodes(viewState.rootNodes)) {
+        if (tabUrlsMap[node.tabId]) return true;
+      }
+    }
+    return false;
+  }
+
   /**
-   * グループタブを復元
-   * TreeStateを深さ優先で走査し、Chromeタブと前から順番に突き合わせながら、
-   * TreeStateにグループノードがあるがChrome側に対応するタブがない場合はその位置にグループタブを作成する
+   * 保存済みのtabId->URLマップを使い、URL+相対順序照合でブラウザ再起動後のtabIdを再構築する
    */
-  private async restoreGroupTabs(): Promise<void> {
+  private async restoreWindowByUrlMatching(
+    windowState: WindowState,
+    tabUrlsMap: TabUrlsMap
+  ): Promise<void> {
     const groupTabUrl = `chrome-extension://${chrome.runtime.id}/group.html`;
 
-    for (const windowState of this.windows) {
-      let windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
+    const snapshotViews: SnapshotViewInput[] = windowState.views.map((viewState, vi) => ({
+      id: String(vi),
+      name: viewState.name,
+      color: viewState.color,
+      icon: viewState.icon,
+    }));
 
-      windowTabs = windowTabs
-        .filter((t) => t.id !== undefined && !t.pinned)
-        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    const snapshotTabs: SnapshotTabInput[] = [];
+    let currentIndex = 0;
 
-      const flattenNodes = windowState.views.flatMap((viewState) => flattenTabNodes(viewState.rootNodes));
+    for (let vi = 0; vi < windowState.views.length; vi++) {
+      const viewState = windowState.views[vi];
+      for (const tabId of viewState.pinnedTabIds) {
+        snapshotTabs.push({
+          index: currentIndex++,
+          url: tabUrlsMap[tabId] ?? '',
+          title: '',
+          parentIndex: null,
+          viewId: String(vi),
+          isExpanded: true,
+          pinned: true,
+        });
+      }
+    }
 
-      let chromeIndex = 0;
-      for (let treeIndex = 0; treeIndex < flattenNodes.length; treeIndex++) {
-        const node = flattenNodes[treeIndex];
-
-        if (node.groupInfo) {
-          const chromeTab = windowTabs[chromeIndex];
-
-          if (chromeTab && chromeTab.url?.startsWith(groupTabUrl)) {
-            chromeIndex++;
-          } else {
-            const insertIndex = chromeTab?.index ?? windowTabs.length;
-            const createdGroupTab = await ignoreMissingTabOrWindow(chrome.tabs.create({
-              url: groupTabUrl,
-              windowId: windowState.windowId,
-              index: insertIndex,
-              active: false,
-            }));
-            if (!createdGroupTab) {
-              break;
-            }
-
-            windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
-            windowTabs = windowTabs
-              .filter((t) => t.id !== undefined && !t.pinned)
-              .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-            chromeIndex++;
+    let expectedGroupCount = 0;
+    for (let vi = 0; vi < windowState.views.length; vi++) {
+      const viewState = windowState.views[vi];
+      const collectNodes = (nodes: TabNode[], parentSnapIndex: number | null): void => {
+        for (const node of nodes) {
+          const myIndex = currentIndex++;
+          if (node.groupInfo) {
+            expectedGroupCount++;
           }
+          const url = node.groupInfo
+            ? (tabUrlsMap[node.tabId] || groupTabUrl)
+            : (tabUrlsMap[node.tabId] ?? '');
+          snapshotTabs.push({
+            index: myIndex,
+            url,
+            title: '',
+            parentIndex: parentSnapIndex,
+            viewId: String(vi),
+            isExpanded: node.isExpanded,
+            pinned: false,
+            ...(node.groupInfo ? { groupInfo: node.groupInfo } : {}),
+          });
+          collectNodes(node.children, myIndex);
+        }
+      };
+      collectNodes(viewState.rootNodes, null);
+    }
+
+    let windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
+    const actualGroupCount = windowTabs.filter((t) => {
+      const url = t.url || t.pendingUrl || '';
+      return !t.pinned && url.startsWith(groupTabUrl);
+    }).length;
+
+    if (expectedGroupCount > actualGroupCount) {
+      const missingCount = expectedGroupCount - actualGroupCount;
+      for (let k = 0; k < missingCount; k++) {
+        await ignoreMissingTabOrWindow(
+          chrome.tabs.create({
+            url: groupTabUrl,
+            windowId: windowState.windowId,
+            active: false,
+          })
+        );
+      }
+      windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
+    }
+
+    const currentTabs = windowTabs
+      .filter((t): t is chrome.tabs.Tab & { id: number } => {
+        const url = t.url || t.pendingUrl || '';
+        return t.id !== undefined && !isSidePanelUrl(url);
+      })
+      .map((t) => ({
+        tabId: t.id,
+        url: t.url || t.pendingUrl || '',
+        pinned: Boolean(t.pinned),
+        index: t.index ?? 0,
+      }));
+
+    const result = buildViewsFromSnapshotInPlace(snapshotViews, snapshotTabs, currentTabs, {
+      includeUnmatchedCurrentTabs: false,
+    });
+    windowState.views = result.views;
+    if (windowState.activeViewIndex < 0 || windowState.activeViewIndex >= windowState.views.length) {
+      windowState.activeViewIndex = 0;
+    }
+  }
+
+  /**
+   * グループタブを復元（保存済みURLマップがない初回移行時用）
+   */
+  private async restoreGroupTabsForWindow(windowState: WindowState): Promise<void> {
+    const groupTabUrl = `chrome-extension://${chrome.runtime.id}/group.html`;
+
+    let windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
+
+    windowTabs = windowTabs
+      .filter((t) => t.id !== undefined && !t.pinned)
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+
+    const flattenNodes = windowState.views.flatMap((viewState) => flattenTabNodes(viewState.rootNodes));
+
+    let chromeIndex = 0;
+    for (let treeIndex = 0; treeIndex < flattenNodes.length; treeIndex++) {
+      const node = flattenNodes[treeIndex];
+
+      if (node.groupInfo) {
+        const chromeTab = windowTabs[chromeIndex];
+
+        if (chromeTab && chromeTab.url?.startsWith(groupTabUrl)) {
+          chromeIndex++;
         } else {
+          const insertIndex = chromeTab?.index ?? windowTabs.length;
+          const createdGroupTab = await ignoreMissingTabOrWindow(chrome.tabs.create({
+            url: groupTabUrl,
+            windowId: windowState.windowId,
+            index: insertIndex,
+            active: false,
+          }));
+          if (!createdGroupTab) {
+            break;
+          }
+
+          windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
+          windowTabs = windowTabs
+            .filter((t) => t.id !== undefined && !t.pinned)
+            .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
           chromeIndex++;
         }
+      } else {
+        chromeIndex++;
       }
     }
   }
 
   /**
-   * tabIdを再構築
-   * ブラウザ再起動後はtabIdが変わるため、インデックスベースでマッチングを行う
+   * tabIdを再構築（保存済みURLマップがない初回移行時用）
    */
-  private async rebuildTabIds(): Promise<void> {
+  private async rebuildTabIdsForWindow(windowState: WindowState): Promise<void> {
     const isSidePanelTab = (tab: chrome.tabs.Tab): boolean => isSidePanelUrl(tab.url || tab.pendingUrl);
 
-    for (const windowState of this.windows) {
-      const windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
+    const windowTabs = await chrome.tabs.query({ windowId: windowState.windowId });
 
-      const chromePinnedTabs = windowTabs
-        .filter((t) => t.id !== undefined && t.pinned && !isSidePanelTab(t))
-        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    const chromePinnedTabs = windowTabs
+      .filter((t) => t.id !== undefined && t.pinned && !isSidePanelTab(t))
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
-      const orderedOldPinnedIds: number[] = [];
-      for (const viewState of windowState.views) {
-        for (const id of viewState.pinnedTabIds) {
-          orderedOldPinnedIds.push(id);
-        }
+    const orderedOldPinnedIds: number[] = [];
+    for (const viewState of windowState.views) {
+      for (const id of viewState.pinnedTabIds) {
+        orderedOldPinnedIds.push(id);
       }
+    }
 
-      const pinnedIdMap = new Map<number, number>();
-      for (let i = 0; i < orderedOldPinnedIds.length && i < chromePinnedTabs.length; i++) {
-        pinnedIdMap.set(orderedOldPinnedIds[i], chromePinnedTabs[i].id!);
+    const pinnedIdMap = new Map<number, number>();
+    for (let i = 0; i < orderedOldPinnedIds.length && i < chromePinnedTabs.length; i++) {
+      pinnedIdMap.set(orderedOldPinnedIds[i], chromePinnedTabs[i].id!);
+    }
+
+    for (const viewState of windowState.views) {
+      viewState.pinnedTabIds = viewState.pinnedTabIds
+        .map((id) => pinnedIdMap.get(id))
+        .filter((id): id is number => id !== undefined);
+    }
+
+    const chromeAllNonPinned = windowTabs
+      .filter((t) => t.id !== undefined && !t.pinned)
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+
+    const flattenNodes = windowState.views.flatMap((viewState) => flattenTabNodes(viewState.rootNodes));
+
+    // sidepanelタブに対応するノードを特定してTreeStateから削除
+    const sidepanelNodeTabIds: number[] = [];
+    for (let i = 0; i < flattenNodes.length && i < chromeAllNonPinned.length; i++) {
+      const chromeTab = chromeAllNonPinned[i];
+      if (isSidePanelTab(chromeTab)) {
+        sidepanelNodeTabIds.push(flattenNodes[i].tabId);
       }
+    }
 
-      for (const viewState of windowState.views) {
-        viewState.pinnedTabIds = viewState.pinnedTabIds
-          .map((id) => pinnedIdMap.get(id))
-          .filter((id): id is number => id !== undefined);
-      }
+    for (const tabId of sidepanelNodeTabIds) {
+      this.removeTabFromTree(tabId, 'close_all');
+    }
 
-      const chromeAllNonPinned = windowTabs
-        .filter((t) => t.id !== undefined && !t.pinned)
-        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    const cleanFlattenNodes = windowState.views.flatMap((viewState) => flattenTabNodes(viewState.rootNodes));
 
-      const flattenNodes = windowState.views.flatMap((viewState) => flattenTabNodes(viewState.rootNodes));
+    const chromeNonPinnedTabs = chromeAllNonPinned.filter((t) => !isSidePanelTab(t));
 
-      // sidepanelタブに対応するノードを特定してTreeStateから削除
-      const sidepanelNodeTabIds: number[] = [];
-      for (let i = 0; i < flattenNodes.length && i < chromeAllNonPinned.length; i++) {
-        const chromeTab = chromeAllNonPinned[i];
-        if (isSidePanelTab(chromeTab)) {
-          sidepanelNodeTabIds.push(flattenNodes[i].tabId);
-        }
-      }
-
-      for (const tabId of sidepanelNodeTabIds) {
-        this.removeTabFromTree(tabId, 'close_all');
-      }
-
-      const cleanFlattenNodes = windowState.views.flatMap((viewState) => flattenTabNodes(viewState.rootNodes));
-
-      const chromeNonPinnedTabs = chromeAllNonPinned.filter((t) => !isSidePanelTab(t));
-
-      for (let i = 0; i < cleanFlattenNodes.length && i < chromeNonPinnedTabs.length; i++) {
-        const newTabId = chromeNonPinnedTabs[i].id!;
-        cleanFlattenNodes[i].tabId = newTabId;
-      }
+    for (let i = 0; i < cleanFlattenNodes.length && i < chromeNonPinnedTabs.length; i++) {
+      const newTabId = chromeNonPinnedTabs[i].id!;
+      cleanFlattenNodes[i].tabId = newTabId;
     }
   }
 
@@ -2002,6 +2138,21 @@ export class TreeStateManager {
       }
     }
 
+    await this.persistState();
+  }
+
+  /**
+   * 既存ウィンドウのビューとツリー構造をスナップショット照合結果で置き換える
+   */
+  async applySnapshotToExistingWindow(
+    windowId: number,
+    views: ViewState[]
+  ): Promise<void> {
+    const windowState = this.getOrCreateWindowState(windowId);
+    windowState.views = views;
+    if (windowState.activeViewIndex < 0 || windowState.activeViewIndex >= views.length) {
+      windowState.activeViewIndex = 0;
+    }
     await this.persistState();
   }
 

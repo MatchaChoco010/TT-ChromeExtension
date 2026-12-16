@@ -113,6 +113,9 @@ export type TabTitlesMap = Record<number, string>;
 /** ファビコンマップ (url -> favIconUrl) URLベースで保存しブラウザ再起動後も復元可能 */
 export type TabFaviconsMap = Record<string, string>;
 
+/** タブURLマップ (tabId -> url) ブラウザ再起動時のURL照合復元に使用 */
+export type TabUrlsMap = Record<number, string>;
+
 export interface StorageSchema {
   tree_state: TreeState;
   user_settings: UserSettings;
@@ -120,6 +123,7 @@ export interface StorageSchema {
   groups: Record<string, Group>;
   tab_titles: TabTitlesMap;
   tab_favicons: TabFaviconsMap;
+  tab_urls: TabUrlsMap;
 }
 
 export type StorageKey = keyof StorageSchema;
@@ -199,6 +203,10 @@ export type ServiceWorkerRequest =
   | {
       type: 'RESTORE_SNAPSHOT';
       payload: { jsonData: string; closeCurrentTabs: boolean };
+    }
+  | {
+      type: 'APPLY_SNAPSHOT_TO_CURRENT_TABS';
+      payload: { jsonData: string };
     }
   | { type: 'DUPLICATE_SUBTREE'; payload: { tabId: number } }
   | { type: 'GET_GROUP_INFO'; payload: { tabId: number } }
@@ -296,6 +304,7 @@ interface ServiceWorkerResponseDataMap {
   CREATE_VIEW: { viewIndex: number };
   CREATE_NEW_TAB: { tabId: number | undefined };
   OPEN_SETTINGS_TAB: { tabId: number | undefined };
+  APPLY_SNAPSHOT_TO_CURRENT_TABS: { matchedCount: number; unmatchedCurrentCount: number };
 }
 
 export type ServiceWorkerResponseData<K extends ServiceWorkerRequestType> =

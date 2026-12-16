@@ -1,11 +1,16 @@
 /**
  * スナップショットの作成・復元要求の処理
  */
-import { treeStateManager, snapshotManager } from '../background-services';
+import { treeStateManager, snapshotManager, tabUrlPersistence } from '../background-services';
 import { restoringTabIds, snapshotRestoreState } from '../pending-state';
 import { ignoreMissingTabOrWindow } from '@/utils/chrome-errors';
 import { trackHandler } from '../handler-tracking';
 import { isSidePanelUrl } from '@/utils/extension-urls';
+import {
+  buildViewsFromSnapshotInPlace,
+  type SnapshotTabInput,
+  type SnapshotViewInput,
+} from '@/services/snapshot-inplace-matcher';
 
 export async function handleCreateSnapshot(): Promise<void> {
   await snapshotManager.createManualSnapshot();
@@ -155,4 +160,105 @@ export async function handleRestoreSnapshot(jsonData: string, closeCurrentTabs: 
   trackHandler(() => discardTabsInBatches(Array.from(indexToNewTabId.values()))).catch((error: unknown) => {
     console.error('[handleRestoreSnapshot] Failed to discard restored tabs:', error);
   });
+}
+
+/**
+ * 現在開いているタブを閉じずに、スナップショットの階層構造・ビュー・ピン留めをURL照合で適用する
+ */
+export async function handleApplySnapshotToCurrentTabs(
+  jsonData: string
+): Promise<{ matchedCount: number; unmatchedCurrentCount: number }> {
+  const parsed = JSON.parse(jsonData);
+  const snapshotTabs: SnapshotTabInput[] = parsed?.data?.tabs ?? [];
+  const snapshotViews: SnapshotViewInput[] = parsed?.data?.views ?? [];
+
+  if (snapshotTabs.length === 0) {
+    return { matchedCount: 0, unmatchedCurrentCount: 0 };
+  }
+
+  snapshotRestoreState.inProgress = true;
+  let totalMatched = 0;
+  let totalUnmatched = 0;
+
+  try {
+    const normalWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+    const targetWindowIds = normalWindows
+      .map((w) => w.id)
+      .filter((id): id is number => id !== undefined)
+      .sort((a, b) => a - b);
+
+    if (targetWindowIds.length === 0) {
+      return { matchedCount: 0, unmatchedCurrentCount: 0 };
+    }
+
+    const tabsByWindowIndex = new Map<number, SnapshotTabInput[]>();
+    for (const tab of snapshotTabs) {
+      const wIdx = tab.windowIndex ?? 0;
+      const list = tabsByWindowIndex.get(wIdx);
+      if (list) list.push(tab);
+      else tabsByWindowIndex.set(wIdx, [tab]);
+    }
+    const sortedWindowIndices = Array.from(tabsByWindowIndex.keys()).sort((a, b) => a - b);
+
+    const groupTabUrl = `chrome-extension://${chrome.runtime.id}/group.html`;
+
+    for (let i = 0; i < sortedWindowIndices.length && i < targetWindowIds.length; i++) {
+      const snapWindowIndex = sortedWindowIndices[i];
+      const windowId = targetWindowIds[i];
+      const windowSnapTabs = tabsByWindowIndex.get(snapWindowIndex) ?? [];
+
+      const snapshotGroupCount = windowSnapTabs.filter((t) => !t.pinned && Boolean(t.groupInfo)).length;
+      let chromeTabs = await chrome.tabs.query({ windowId });
+      const currentGroupCount = chromeTabs.filter((t) => {
+        const url = t.url || t.pendingUrl || '';
+        return !t.pinned && url.startsWith(groupTabUrl);
+      }).length;
+
+      if (snapshotGroupCount > currentGroupCount) {
+        const missingCount = snapshotGroupCount - currentGroupCount;
+        for (let k = 0; k < missingCount; k++) {
+          const created = await ignoreMissingTabOrWindow(
+            chrome.tabs.create({ url: groupTabUrl, windowId, active: false })
+          );
+          if (created?.id !== undefined) {
+            restoringTabIds.add(created.id);
+          }
+        }
+        chromeTabs = await chrome.tabs.query({ windowId });
+      }
+
+      const currentTabInputs = chromeTabs
+        .filter((t): t is chrome.tabs.Tab & { id: number } => {
+          const url = t.url || t.pendingUrl || '';
+          return t.id !== undefined && !isSidePanelUrl(url);
+        })
+        .map((t) => ({
+          tabId: t.id,
+          url: t.url || t.pendingUrl || '',
+          pinned: Boolean(t.pinned),
+          index: t.index ?? 0,
+        }));
+
+      const windowViews =
+        sortedWindowIndices.length === 1
+          ? snapshotViews
+          : snapshotViews.filter((v) => windowSnapTabs.some((t) => t.viewId === v.id));
+
+      const result = buildViewsFromSnapshotInPlace(windowViews, windowSnapTabs, currentTabInputs);
+      totalMatched += result.matchedCount;
+      totalUnmatched += result.unmatchedCurrentCount;
+
+      await treeStateManager.applySnapshotToExistingWindow(windowId, result.views);
+      await treeStateManager.syncTreeStateToChromeTabs(windowId);
+    }
+  } finally {
+    restoringTabIds.clear();
+    snapshotRestoreState.inProgress = false;
+  }
+
+  const allTabs = await chrome.tabs.query({});
+  await tabUrlPersistence.syncFromChromeTabs(allTabs);
+
+  treeStateManager.notifyStateChanged();
+  return { matchedCount: totalMatched, unmatchedCurrentCount: totalUnmatched };
 }

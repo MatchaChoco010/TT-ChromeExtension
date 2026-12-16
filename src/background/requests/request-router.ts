@@ -45,7 +45,11 @@ import {
   handleRemoveTabFromTreeGroup,
   handleSaveGroups,
 } from './group-request-handlers';
-import { handleCreateSnapshot, handleRestoreSnapshot } from './snapshot-request-handlers';
+import {
+  handleCreateSnapshot,
+  handleRestoreSnapshot,
+  handleApplySnapshotToCurrentTabs,
+} from './snapshot-request-handlers';
 import { handleSaveUserSettings } from './settings-request-handlers';
 
 type RequestHandlerMap = {
@@ -91,6 +95,7 @@ const requestHandlers: RequestHandlerMap = {
   SAVE_GROUPS: (p) => handleSaveGroups(p.groups),
   CREATE_SNAPSHOT: () => handleCreateSnapshot(),
   RESTORE_SNAPSHOT: (p) => handleRestoreSnapshot(p.jsonData, p.closeCurrentTabs),
+  APPLY_SNAPSHOT_TO_CURRENT_TABS: (p) => handleApplySnapshotToCurrentTabs(p.jsonData),
   SAVE_USER_SETTINGS: (p) => handleSaveUserSettings(p.settings),
 };
 

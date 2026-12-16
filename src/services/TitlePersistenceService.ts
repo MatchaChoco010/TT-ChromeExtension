@@ -9,6 +9,9 @@ export class TitlePersistenceService {
   constructor(private storageService: IStorageService) {}
 
   saveTitle(tabId: number, title: string): void {
+    if (this.titles[tabId] === title) {
+      return;
+    }
     this.titles[tabId] = title;
     this.debouncedSave();
   }
@@ -22,6 +25,9 @@ export class TitlePersistenceService {
   }
 
   removeTitle(tabId: number): void {
+    if (!(tabId in this.titles)) {
+      return;
+    }
     delete this.titles[tabId];
     this.debouncedSave();
   }

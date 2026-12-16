@@ -79,6 +79,9 @@ export const TreeStateProvider: React.FC<TreeStateProviderProps> = ({
   const [lastSelectedTabId, setLastSelectedTabId] = useState<number | null>(null);
   const [currentWindowId, setCurrentWindowId] = useState<number | null>(null);
   const viewActiveTabIdsRef = useRef<Record<number, number>>({});
+  const persistedTitlesRef = useRef<Record<number, string>>({});
+  const persistedFaviconsRef = useRef<Record<string, string>>({});
+  const persistedCacheLoadedRef = useRef(false);
   const beginTreeStateRequest = useLatestRequestGuard();
   const beginGroupsRequest = useLatestRequestGuard();
   const beginUnreadTabsRequest = useLatestRequestGuard();
@@ -141,11 +144,20 @@ export const TreeStateProvider: React.FC<TreeStateProviderProps> = ({
   const loadTabInfoMap = React.useCallback(async () => {
     const isLatestRequest = beginTabInfoRequest();
     try {
-      const storedTitlesResult = await chrome.storage.local.get(STORAGE_KEYS.TAB_TITLES);
-      const persistedTitles: Record<number, string> = (storedTitlesResult[STORAGE_KEYS.TAB_TITLES] as Record<number, string> | undefined) || {};
+      if (!persistedCacheLoadedRef.current) {
+        const [storedTitlesResult, storedFaviconsResult] = await Promise.all([
+          chrome.storage.local.get(STORAGE_KEYS.TAB_TITLES),
+          chrome.storage.local.get(STORAGE_KEYS.TAB_FAVICONS),
+        ]);
+        persistedTitlesRef.current =
+          (storedTitlesResult?.[STORAGE_KEYS.TAB_TITLES] as Record<number, string> | undefined) || {};
+        persistedFaviconsRef.current =
+          (storedFaviconsResult?.[STORAGE_KEYS.TAB_FAVICONS] as Record<string, string> | undefined) || {};
+        persistedCacheLoadedRef.current = true;
+      }
 
-      const storedFaviconsResult = await chrome.storage.local.get(STORAGE_KEYS.TAB_FAVICONS);
-      const persistedFavicons: Record<string, string> = (storedFaviconsResult[STORAGE_KEYS.TAB_FAVICONS] as Record<string, string> | undefined) || {};
+      const persistedTitles = persistedTitlesRef.current;
+      const persistedFavicons = persistedFaviconsRef.current;
 
       const tabs = await chrome.tabs.query({});
 
@@ -231,6 +243,42 @@ export const TreeStateProvider: React.FC<TreeStateProviderProps> = ({
       chrome.runtime.onMessage.removeListener(messageListener);
     };
   }, [beginTreeStateRequest, loadTabInfoMap, loadUnreadTabs, loadGroups]);
+
+  useEffect(() => {
+    if (!chrome.storage?.onChanged) {
+      return;
+    }
+
+    const handleStorageChanged = (
+      changes: { [key: string]: chrome.storage.StorageChange },
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+
+      let cacheUpdated = false;
+      if (STORAGE_KEYS.TAB_TITLES in changes) {
+        persistedTitlesRef.current =
+          (changes[STORAGE_KEYS.TAB_TITLES].newValue as Record<number, string> | undefined) || {};
+        persistedCacheLoadedRef.current = true;
+        cacheUpdated = true;
+      }
+      if (STORAGE_KEYS.TAB_FAVICONS in changes) {
+        persistedFaviconsRef.current =
+          (changes[STORAGE_KEYS.TAB_FAVICONS].newValue as Record<string, string> | undefined) || {};
+        persistedCacheLoadedRef.current = true;
+        cacheUpdated = true;
+      }
+
+      if (cacheUpdated) {
+        loadTabInfoMap();
+      }
+    };
+
+    chrome.storage.onChanged.addListener(handleStorageChanged);
+    return () => {
+      chrome.storage.onChanged.removeListener(handleStorageChanged);
+    };
+  }, [loadTabInfoMap]);
 
   useEffect(() => {
     const handleTabActivated = (activeInfo: chrome.tabs.OnActivatedInfo) => {

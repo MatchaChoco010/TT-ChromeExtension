@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures/extension';
 import { setupWindow } from './utils/setup-utils';
-import { getCurrentWindowId, getTestServerUrl } from './utils/tab-utils';
+import { createTab, closeTab, getCurrentWindowId, getTestServerUrl } from './utils/tab-utils';
 import {
   waitForSnapshotFile,
   readSnapshotFile,
@@ -123,6 +123,104 @@ test.describe('スナップショット機能', () => {
 
     cleanupDownloadDir(downloadDir);
     await newPage.close();
+    await sidePanelPage.close();
+  });
+
+  test('既存タブを閉じずにスナップショットの階層構造をインプレース適用できる', async ({
+    extensionContext,
+    serviceWorker,
+    downloadDir,
+  }) => {
+    const windowId = await getCurrentWindowId(serviceWorker);
+    const { initialBrowserTabId, sidePanelPage } = await setupWindow(extensionContext, serviceWorker, windowId);
+
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+    ], 0);
+
+    const parentTabId = await createTab(serviceWorker, getTestServerUrl('/inplace-parent'));
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0 },
+    ], 0);
+
+    const childTabId = await createTab(serviceWorker, getTestServerUrl('/inplace-child'), parentTabId);
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0, expanded: true },
+      { tabId: childTabId, depth: 1 },
+    ], 0);
+
+    // 親子構造がある状態でスナップショットを作成
+    await sidePanelPage.evaluate(async () => {
+      await chrome.runtime.sendMessage({ type: 'CREATE_SNAPSHOT' });
+    });
+    const snapshotFile = await waitForSnapshotFile(downloadDir, 10000);
+    expect(snapshotFile).not.toBeNull();
+    const snapshotJson = JSON.stringify(readSnapshotFile(snapshotFile!));
+
+    // スナップショット後に階層を崩し、さらに新規タブを追加
+    await sidePanelPage.evaluate(
+      async ({ childId }) => {
+        await chrome.runtime.sendMessage({
+          type: 'MOVE_NODE',
+          payload: { tabId: childId, targetParentTabId: null, selectedTabIds: [] },
+        });
+      },
+      { childId: childTabId }
+    );
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0 },
+      { tabId: childTabId, depth: 0 },
+    ], 0);
+
+    const extraTabId = await createTab(serviceWorker, getTestServerUrl('/inplace-extra'));
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0 },
+      { tabId: childTabId, depth: 0 },
+      { tabId: extraTabId, depth: 0 },
+    ], 0);
+
+    // インプレース適用を実行：既存タブIDをそのまま維持しつつ親子階層が復元され、新規タブも保持される
+    const response = await sidePanelPage.evaluate(async (jsonData) => {
+      return chrome.runtime.sendMessage({
+        type: 'APPLY_SNAPSHOT_TO_CURRENT_TABS',
+        payload: { jsonData },
+      });
+    }, snapshotJson);
+
+    expect(response.success).toBe(true);
+    expect(response.data.matchedCount).toBe(3);
+    expect(response.data.unmatchedCurrentCount).toBe(1);
+
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0, expanded: true },
+      { tabId: childTabId, depth: 1 },
+      { tabId: extraTabId, depth: 0 },
+    ], 0);
+
+    await closeTab(serviceWorker, extraTabId);
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0, expanded: true },
+      { tabId: childTabId, depth: 1 },
+    ], 0);
+
+    await closeTab(serviceWorker, childTabId);
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+      { tabId: parentTabId, depth: 0 },
+    ], 0);
+
+    await closeTab(serviceWorker, parentTabId);
+    await assertTabStructure(sidePanelPage, windowId, [
+      { tabId: initialBrowserTabId, depth: 0 },
+    ], 0);
+
+    cleanupDownloadDir(downloadDir);
     await sidePanelPage.close();
   });
 });

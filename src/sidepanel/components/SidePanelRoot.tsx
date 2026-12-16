@@ -130,7 +130,7 @@ const TreeViewContent: React.FC = () => {
     return currentWindowState.views[currentViewIndex] || null;
   }, [currentWindowState, currentViewIndex]);
 
-  const buildTree = (): UITabNode[] => {
+  const nodes = useMemo((): UITabNode[] => {
     if (!currentViewState) return [];
 
     const pinnedTabIdSet = new Set(pinnedTabIds);
@@ -192,9 +192,7 @@ const TreeViewContent: React.FC = () => {
     rootNodes.push(...orphanedChildren);
 
     return rootNodes;
-  };
-
-  const nodes = buildTree();
+  }, [currentViewState, pinnedTabIds, currentWindowId, tabInfoMap]);
 
   const handlePinnedTabClick = (tabId: number) => {
     clearSelection();

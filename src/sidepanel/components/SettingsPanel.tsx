@@ -76,6 +76,29 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
   };
 
+  const handleApplyToExistingTabs = async () => {
+    if (!pendingJsonData) return;
+
+    try {
+      setIsProcessing(true);
+      setShowRestoreOptions(false);
+
+      const result = await sendServiceWorkerRequest('APPLY_SNAPSHOT_TO_CURRENT_TABS', {
+        jsonData: pendingJsonData,
+      });
+
+      setPendingJsonData(null);
+      setStatusMessage(
+        `既存タブに階層構造を適用しました（一致: ${result.matchedCount}件、既存タブ保持: ${result.unmatchedCurrentCount}件）`
+      );
+    } catch (error) {
+      console.error('Failed to apply snapshot to current tabs:', error);
+      setStatusMessage('既存タブへの階層構造の適用に失敗しました');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   const handleCancelRestore = () => {
     setShowRestoreOptions(false);
     setPendingJsonData(null);
@@ -407,8 +430,18 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           {showRestoreOptions && (
             <div className="mb-3 p-3 bg-gray-800 rounded-md border border-gray-700">
-              <p className="text-sm text-gray-300 mb-3">スナップショットを新しいウィンドウで復元します。</p>
-              <div className="flex gap-2">
+              <p className="text-sm text-gray-300 mb-3">
+                復元方法を選択してください。「既存タブに階層構造を適用」は開いているタブを閉じずにURL照合で階層構造だけを復元します。
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  data-testid="settings-restore-apply-existing"
+                  onClick={handleApplyToExistingTabs}
+                  disabled={isProcessing}
+                  className="flex-1 px-3 py-2 bg-green-600 hover:bg-green-700 text-white text-sm rounded disabled:opacity-50 transition-colors"
+                >
+                  既存タブに階層構造を適用
+                </button>
                 <button
                   data-testid="settings-restore-new-window"
                   onClick={() => handleRestore(false)}
