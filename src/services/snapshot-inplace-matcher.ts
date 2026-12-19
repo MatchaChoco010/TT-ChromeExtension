@@ -226,6 +226,51 @@ function matchTabLists(
     matchByKey(getOriginKey);
   }
 
+  // 第4段階: URLが未保存(空文字)だった旧ノード限定で、前後のマッチ済みアンカーに挟まれた未マッチ現在タブと補完対応付けする
+  const hasEmptySnapUrl = snapUrls.some((u, i) => u === '' && !snapToCur.has(i));
+  if (hasEmptySnapUrl) {
+    const anchors = Array.from(snapToCur.entries()).sort((a, b) => a[0] - b[0]);
+    const intervals: Array<{ sStart: number; sEnd: number; cStart: number; cEnd: number }> = [];
+
+    let prevS = -1;
+    let prevC = -1;
+    for (const [sPos, cPos] of anchors) {
+      if (cPos > prevC) {
+        intervals.push({ sStart: prevS + 1, sEnd: sPos, cStart: prevC + 1, cEnd: cPos });
+        prevS = sPos;
+        prevC = cPos;
+      }
+    }
+    intervals.push({
+      sStart: prevS + 1,
+      sEnd: snapUrls.length,
+      cStart: prevC + 1,
+      cEnd: curUrls.length,
+    });
+
+    for (const { sStart, sEnd, cStart, cEnd } of intervals) {
+      const emptySnapPositions: number[] = [];
+      for (let i = sStart; i < sEnd; i++) {
+        if (!snapToCur.has(i) && snapUrls[i] === '') {
+          emptySnapPositions.push(i);
+        }
+      }
+      if (emptySnapPositions.length === 0) continue;
+
+      const availableCurPositions: number[] = [];
+      for (let j = cStart; j < cEnd; j++) {
+        if (!curToSnap.has(j)) {
+          availableCurPositions.push(j);
+        }
+      }
+
+      const count = Math.min(emptySnapPositions.length, availableCurPositions.length);
+      for (let k = 0; k < count; k++) {
+        registerPair(emptySnapPositions[k], availableCurPositions[k]);
+      }
+    }
+  }
+
   return { snapToCur, curToSnap };
 }
 
@@ -417,6 +462,7 @@ export function buildViewsFromSnapshotInPlace(
 
   // 3. 未マッチの現在通常タブ（スナップショット後に開いた新規タブ等）を元の相対位置付近へ挿入
   let unmatchedNormalCount = 0;
+  const lastInsertedAfterGroup = new Map<TabNode, TabNode>();
   let j = 0;
   while (j < currentNormal.length) {
     if (normalMatch.curToSnap.has(j)) {
@@ -445,29 +491,71 @@ export function buildViewsFromSnapshotInPlace(
       });
     }
 
+    const findParentContainer = (viewIndex: number, targetNode: TabNode): { list: TabNode[]; index: number } | null => {
+      const search = (list: TabNode[]): { list: TabNode[]; index: number } | null => {
+        const idx = list.indexOf(targetNode);
+        if (idx !== -1) return { list, index: idx };
+        for (const item of list) {
+          const found = search(item.children);
+          if (found) return found;
+        }
+        return null;
+      };
+      return search(views[viewIndex].rootNodes);
+    };
+
+    const insertAfterGroupNode = (viewIndex: number, groupNode: TabNode): boolean => {
+      const anchor = lastInsertedAfterGroup.get(groupNode) ?? groupNode;
+      const anchorContainer = findParentContainer(viewIndex, anchor);
+      if (anchorContainer) {
+        anchorContainer.list.splice(anchorContainer.index + 1, 0, ...newNodes);
+        lastInsertedAfterGroup.set(groupNode, newNodes[newNodes.length - 1]);
+        return true;
+      }
+      return false;
+    };
+
+    const insertAfterGroupOrParent = (loc: NodeLocation): boolean => {
+      if (loc.parent?.groupInfo) {
+        return insertAfterGroupNode(loc.viewIndex, loc.parent);
+      }
+      return false;
+    };
+
     if (prevLoc && nextLoc && nextLoc.parent === prevLoc.node) {
-      // 直前のノードの最初の子（nextLocの直前）として挿入
-      const targetList = prevLoc.node.children;
-      const nextIdx = targetList.indexOf(nextLoc.node);
-      const insertAt = nextIdx !== -1 ? nextIdx : 0;
-      targetList.splice(insertAt, 0, ...newNodes);
-    } else if (prevLoc && nextLoc && prevLoc.viewIndex === nextLoc.viewIndex && prevLoc.parent === nextLoc.parent) {
-      // 同一親・同一ビュー内の兄弟の間（nextLocの直前）に挿入
-      const targetList = nextLoc.parent ? nextLoc.parent.children : views[nextLoc.viewIndex].rootNodes;
-      const nextIdx = targetList.indexOf(nextLoc.node);
-      if (nextIdx !== -1) {
-        targetList.splice(nextIdx, 0, ...newNodes);
+      if (prevLoc.node.groupInfo) {
+        // グループノードとその子の間に挟まった未マッチタブはグループ内に吸い込まず直後に配置
+        if (!insertAfterGroupNode(prevLoc.viewIndex, prevLoc.node)) {
+          views[prevLoc.viewIndex].rootNodes.push(...newNodes);
+        }
       } else {
-        targetList.push(...newNodes);
+        // 直前のノードの最初の子（nextLocの直前）として挿入
+        const targetList = prevLoc.node.children;
+        const nextIdx = targetList.indexOf(nextLoc.node);
+        const insertAt = nextIdx !== -1 ? nextIdx : 0;
+        targetList.splice(insertAt, 0, ...newNodes);
+      }
+    } else if (prevLoc && nextLoc && prevLoc.viewIndex === nextLoc.viewIndex && prevLoc.parent === nextLoc.parent) {
+      if (!insertAfterGroupOrParent(prevLoc)) {
+        // 同一親・同一ビュー内の兄弟の間（nextLocの直前）に挿入
+        const targetList = nextLoc.parent ? nextLoc.parent.children : views[nextLoc.viewIndex].rootNodes;
+        const nextIdx = targetList.indexOf(nextLoc.node);
+        if (nextIdx !== -1) {
+          targetList.splice(nextIdx, 0, ...newNodes);
+        } else {
+          targetList.push(...newNodes);
+        }
       }
     } else if (prevLoc && nextLoc) {
-      // 異なる親・ビュー境界に挟まれている場合は直前ノードの直後の兄弟として挿入
-      const targetList = prevLoc.parent ? prevLoc.parent.children : views[prevLoc.viewIndex].rootNodes;
-      const prevIdx = targetList.indexOf(prevLoc.node);
-      if (prevIdx !== -1) {
-        targetList.splice(prevIdx + 1, 0, ...newNodes);
-      } else {
-        targetList.push(...newNodes);
+      if (!insertAfterGroupOrParent(prevLoc)) {
+        // 異なる親・ビュー境界に挟まれている場合は直前ノードの直後の兄弟として挿入
+        const targetList = prevLoc.parent ? prevLoc.parent.children : views[prevLoc.viewIndex].rootNodes;
+        const prevIdx = targetList.indexOf(prevLoc.node);
+        if (prevIdx !== -1) {
+          targetList.splice(prevIdx + 1, 0, ...newNodes);
+        } else {
+          targetList.push(...newNodes);
+        }
       }
     } else if (prevLoc) {
       // 末尾に追加された新規タブは直前の子タブに吸い込まず、該当ビューのルート末尾に配置

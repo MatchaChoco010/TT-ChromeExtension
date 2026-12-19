@@ -36,16 +36,14 @@ describe('TabUrlPersistenceService', () => {
     vi.useRealTimers();
   });
 
-  it('タブURLをデバウンスして永続化し、同一URLの再保存はスキップする', async () => {
+  it('タブURLを即時永続化し、同一URLの再保存はスキップする', async () => {
     service.saveUrl(1, 'https://example.com/a');
     service.saveUrl(1, 'https://example.com/a');
-    await vi.runAllTimersAsync();
 
     expect(mockStorage.set).toHaveBeenCalledTimes(1);
     expect(mockStorage.set).toHaveBeenCalledWith('tab_urls', { 1: 'https://example.com/a' });
 
     service.saveUrl(1, 'https://example.com/a');
-    await vi.runAllTimersAsync();
     expect(mockStorage.set).toHaveBeenCalledTimes(1);
   });
 

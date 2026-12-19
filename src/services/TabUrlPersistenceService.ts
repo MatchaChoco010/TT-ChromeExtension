@@ -1,5 +1,5 @@
 /**
- * タブIDとURLの対応をメモリキャッシュ＋デバウンス保存で永続化するサービス
+ * タブIDとURLの対応をメモリキャッシュ＋即時永続化するサービス
  * ブラウザ再起動時のURL+相対順序照合によるツリー復元に使用する
  */
 import type { IStorageService, TabUrlsMap } from '@/types';
@@ -7,8 +7,6 @@ import { STORAGE_KEYS } from '@/storage/StorageService';
 
 export class TabUrlPersistenceService {
   private urls: TabUrlsMap = {};
-  private saveTimeoutId: ReturnType<typeof setTimeout> | null = null;
-  private readonly DEBOUNCE_MS = 300;
 
   constructor(private storageService: IStorageService) {}
 
@@ -17,7 +15,7 @@ export class TabUrlPersistenceService {
       return;
     }
     this.urls[tabId] = url;
-    this.debouncedSave();
+    void this.saveToStorage();
   }
 
   getUrl(tabId: number): string | undefined {
@@ -33,7 +31,7 @@ export class TabUrlPersistenceService {
       return;
     }
     delete this.urls[tabId];
-    this.debouncedSave();
+    void this.saveToStorage();
   }
 
   replaceTabId(oldTabId: number, newTabId: number): void {
@@ -43,18 +41,13 @@ export class TabUrlPersistenceService {
     }
     delete this.urls[oldTabId];
     this.urls[newTabId] = existing;
-    this.debouncedSave();
+    void this.saveToStorage();
   }
 
   /**
    * 現在開いているChromeタブ一覧と同期し、存在しないtabIdのエントリを削除して即時永続化する
    */
   async syncFromChromeTabs(tabs: chrome.tabs.Tab[]): Promise<void> {
-    if (this.saveTimeoutId !== null) {
-      clearTimeout(this.saveTimeoutId);
-      this.saveTimeoutId = null;
-    }
-
     const nextUrls: TabUrlsMap = {};
     for (const tab of tabs) {
       if (tab.id === undefined) continue;
@@ -73,17 +66,6 @@ export class TabUrlPersistenceService {
     if (stored && typeof stored === 'object') {
       this.urls = { ...stored };
     }
-  }
-
-  private debouncedSave(): void {
-    if (this.saveTimeoutId !== null) {
-      clearTimeout(this.saveTimeoutId);
-    }
-
-    this.saveTimeoutId = setTimeout(() => {
-      this.saveTimeoutId = null;
-      void this.saveToStorage();
-    }, this.DEBOUNCE_MS);
   }
 
   private async saveToStorage(): Promise<void> {

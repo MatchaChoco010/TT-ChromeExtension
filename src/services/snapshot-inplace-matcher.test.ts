@@ -197,4 +197,50 @@ describe('buildViewsFromSnapshotInPlace', () => {
     expect(result.views[0].rootNodes.map((n) => n.tabId)).toEqual([10]);
     expect(result.views[1].rootNodes.map((n) => n.tabId)).toEqual([20]);
   });
+
+  it('グループの子タブ同士の間に挟まった未マッチタブはグループ内に吸い込まずグループ直後に順序通り配置する', () => {
+    const groupUrl = 'chrome-extension://ext-id/group.html';
+    const snapshotTabs: SnapshotTabInput[] = [
+      { index: 0, url: groupUrl, title: 'Group', parentIndex: null, viewId: 'Home', isExpanded: true, pinned: false, groupInfo: { name: 'IT史', color: '#f59e0b' } },
+      { index: 1, url: 'https://it.example/1', title: 'IT1', parentIndex: 0, viewId: 'Home', isExpanded: true, pinned: false },
+      { index: 2, url: 'https://it.example/2', title: 'IT2', parentIndex: 0, viewId: 'Home', isExpanded: true, pinned: false },
+      { index: 3, url: 'https://it.example/3', title: 'IT3', parentIndex: 0, viewId: 'Home', isExpanded: true, pinned: false },
+    ];
+
+    // ジッパー状に無関係な新規タブがグループ子タブの間に混ざった状態
+    const currentTabs: CurrentChromeTabInput[] = [
+      { tabId: 100, url: groupUrl, pinned: false, index: 0 },
+      { tabId: 101, url: 'https://it.example/1', pinned: false, index: 1 },
+      { tabId: 201, url: 'https://tanka.example/1', pinned: false, index: 2 },
+      { tabId: 102, url: 'https://it.example/2', pinned: false, index: 3 },
+      { tabId: 202, url: 'https://tanka.example/2', pinned: false, index: 4 },
+      { tabId: 103, url: 'https://it.example/3', pinned: false, index: 5 },
+    ];
+
+    const result = buildViewsFromSnapshotInPlace(baseViews, snapshotTabs, currentTabs);
+
+    expect(result.views[0].rootNodes.map((n) => n.tabId)).toEqual([100, 201, 202]);
+    expect(result.views[0].rootNodes[0].children.map((n) => n.tabId)).toEqual([101, 102, 103]);
+  });
+
+  it('URLが未保存(空文字)の旧ノードはアンカー間の未マッチ現在タブと補完対応付けされ親子関係を維持する', () => {
+    const snapshotTabs: SnapshotTabInput[] = [
+      { index: 0, url: 'about:blank', title: '', parentIndex: null, viewId: 'Home', isExpanded: true, pinned: false },
+      { index: 1, url: '', title: '', parentIndex: null, viewId: 'Home', isExpanded: true, pinned: false },
+      { index: 2, url: '', title: '', parentIndex: 1, viewId: 'Home', isExpanded: true, pinned: false },
+    ];
+
+    const currentTabs: CurrentChromeTabInput[] = [
+      { tabId: 10, url: 'about:blank', pinned: false, index: 0 },
+      { tabId: 20, url: 'https://parent.example/', pinned: false, index: 1 },
+      { tabId: 30, url: 'https://child.example/', pinned: false, index: 2 },
+    ];
+
+    const result = buildViewsFromSnapshotInPlace(baseViews, snapshotTabs, currentTabs, {
+      includeUnmatchedCurrentTabs: false,
+    });
+
+    expect(result.views[0].rootNodes.map((n) => n.tabId)).toEqual([10, 20]);
+    expect(result.views[0].rootNodes[1].children.map((n) => n.tabId)).toEqual([30]);
+  });
 });

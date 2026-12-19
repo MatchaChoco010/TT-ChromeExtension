@@ -165,46 +165,77 @@ export class ChromeTabSynchronizer {
       }
     }
 
-    // 現在のChrome順序を取得（非ピンタブのみ）
-    const nonPinnedTabs = currentTabs
-      .filter((t) => t.id !== undefined && !t.pinned)
+    // 現在のChrome順序を取得（全タブおよび非ピンタブ）
+    const sortedAllTabs = [...currentTabs]
+      .filter((t): t is chrome.tabs.Tab & { id: number } => t.id !== undefined)
       .sort((a, b) => a.index - b.index);
-    const currentNonPinnedOrder = nonPinnedTabs.map((t) => t.id!);
+    const allTabIds = sortedAllTabs.map((t) => t.id);
+
+    const nonPinnedTabs = sortedAllTabs.filter((t) => !t.pinned);
+    const currentNonPinnedOrder = nonPinnedTabs.map((t) => t.id);
 
     // LISベースで移動が必要なタブを計算
     const tabsToMove = calculateTabsToMove(currentNonPinnedOrder, orderedTabIds);
-
-    const pinnedCount = currentTabs.filter((t) => t.pinned).length;
-
-    const currentIndexMap = new Map<number, number>();
-    for (const tab of currentTabs) {
-      if (tab.id !== undefined) {
-        currentIndexMap.set(tab.id, tab.index);
-      }
+    if (tabsToMove.size === 0) {
+      return;
     }
 
-    // 移動が必要なタブがない場合でも、位置確認のループは実行する
+    const pinnedCount = sortedAllTabs.filter((t) => t.pinned).length;
+
+    // 既に正しい相対順序にあるLIS要素を配置確定済み(placed)とし、
+    // 未配置タブを直前(または直後)の確定済みタブに隣接する実インデックスへ移動する
+    const placed = new Set<number>(orderedTabIds.filter((id) => !tabsToMove.has(id)));
+
     for (let i = 0; i < orderedTabIds.length; i++) {
       const tabId = orderedTabIds[i];
-      const expectedIndex = pinnedCount + i;
-      const currentIndex = currentIndexMap.get(tabId);
-
-      // LIS最適化: 移動不要なタブはスキップ
-      // ただし、tabsToMoveが空の場合は従来通り位置チェックを行う
-      if (tabsToMove.size > 0 && !tabsToMove.has(tabId)) {
+      if (placed.has(tabId)) {
         continue;
       }
 
-      if (currentIndex !== undefined && currentIndex !== expectedIndex) {
-        await ignoreMissingTabOrWindow(chrome.tabs.move(tabId, { index: expectedIndex }));
-        const updatedTabs = await chrome.tabs.query({ windowId });
-        currentIndexMap.clear();
-        for (const tab of updatedTabs) {
-          if (tab.id !== undefined) {
-            currentIndexMap.set(tab.id, tab.index);
+      const curIdx = allTabIds.indexOf(tabId);
+      if (curIdx === -1) {
+        placed.add(tabId);
+        continue;
+      }
+
+      let targetIdx: number;
+      if (i > 0) {
+        const prevIdx = allTabIds.indexOf(orderedTabIds[i - 1]);
+        if (prevIdx === -1) {
+          targetIdx = pinnedCount;
+        } else {
+          targetIdx = curIdx < prevIdx ? prevIdx : prevIdx + 1;
+        }
+      } else {
+        let nextPlacedIdx = -1;
+        for (let k = i + 1; k < orderedTabIds.length; k++) {
+          if (placed.has(orderedTabIds[k])) {
+            nextPlacedIdx = allTabIds.indexOf(orderedTabIds[k]);
+            if (nextPlacedIdx !== -1) break;
           }
         }
+        if (nextPlacedIdx === -1) {
+          targetIdx = pinnedCount;
+        } else {
+          targetIdx = curIdx < nextPlacedIdx ? nextPlacedIdx - 1 : nextPlacedIdx;
+        }
       }
+
+      if (curIdx !== targetIdx) {
+        const moved = await ignoreMissingTabOrWindow(chrome.tabs.move(tabId, { index: targetIdx }));
+        if (moved) {
+          allTabIds.splice(curIdx, 1);
+          allTabIds.splice(targetIdx, 0, tabId);
+        } else {
+          const refreshed = (await chrome.tabs.query({ windowId }))
+            .filter((t): t is chrome.tabs.Tab & { id: number } => t.id !== undefined)
+            .sort((a, b) => a.index - b.index);
+          allTabIds.length = 0;
+          allTabIds.push(...refreshed.map((t) => t.id));
+        }
+      }
+
+      placed.add(tabId);
     }
   }
 
